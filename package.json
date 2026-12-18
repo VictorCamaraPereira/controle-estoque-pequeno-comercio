@@ -1,0 +1,25 @@
+{
+  "name": "controle-estoque-pequeno-comercio",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Controle de estoque pra pequeno comércio em Next.js + TypeScript: saldo, reposição, margem, lista de compra e CSV. Dados fictícios, só no navegador.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2"
+  }
+}
