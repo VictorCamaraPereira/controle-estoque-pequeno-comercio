@@ -8,7 +8,9 @@ import {
   lucroPorUnidade,
   margemPercentual,
   ordenarProdutos,
+  parseNumeroBR,
   produtosParaRepor,
+  sanitizarEstadoSalvo,
   resumoPorCategoria,
   statusEstoque,
   totalUnidades,
@@ -192,5 +194,34 @@ describe("dados de exemplo fictícios", () => {
   });
   it("SKUs únicos", () => {
     expect(new Set(PRODUTOS_EXEMPLO.map((p) => p.sku)).size).toBe(PRODUTOS_EXEMPLO.length);
+  });
+});
+
+describe("regressões da revisão 10x", () => {
+  it("parseNumeroBR entende milhar+decimal e não vira 0 em silêncio", () => {
+    expect(parseNumeroBR("1.234,56")).toBe(1234.56);
+    expect(parseNumeroBR("12,90")).toBe(12.9);
+    expect(parseNumeroBR("12.90")).toBe(12.9);
+    expect(parseNumeroBR("1.234")).toBe(1234);
+    expect(parseNumeroBR("R$ 7,99")).toBe(7.99);
+    expect(parseNumeroBR("abc")).toBeNull();
+    expect(parseNumeroBR("")).toBeNull();
+    expect(parseNumeroBR("1,2,3")).toBeNull();
+  });
+  it("CSV neutraliza fórmula do Excel", () => {
+    const csv = exportarCsv([{ ...base, nome: "=2+5", sku: "+SKU" }]);
+    expect(csv).toContain("'=2+5");
+    expect(csv).toContain("'+SKU");
+    expect(csv).not.toContain(";=");
+  });
+  it("sanitizarEstadoSalvo filtra item corrompido sem quebrar", () => {
+    const estado = sanitizarEstadoSalvo({
+      produtos: [base, { id: "y", nome: "Quebrado", quantidade: "dez" }, null],
+      movimentos: [{ id: "m", produtoId: "x", produtoNome: "Teste", tipo: "entrada", quantidade: 1, motivo: "", dataISO: "2026-12-18" }, { tipo: "hack" }],
+    });
+    expect(estado?.produtos).toHaveLength(1);
+    expect(estado?.movimentos).toHaveLength(1);
+    expect(sanitizarEstadoSalvo("lixo")).toBeNull();
+    expect(sanitizarEstadoSalvo({ produtos: [] })).toBeNull();
   });
 });

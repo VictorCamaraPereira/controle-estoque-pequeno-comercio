@@ -261,7 +261,10 @@ export function formatarBRL(valor: number): string {
 }
 
 function escaparCsv(campo: string): string {
-  return /[";\n]/.test(campo) ? `"${campo.replace(/"/g, '""')}"` : campo;
+  // Anti fórmula do Excel: campo começando com = + - @ (ou tab/CR) viraria
+  // fórmula ao abrir o CSV — prefixa apóstrofo pra virar texto.
+  const seguro = /^[=+\-@\t\r]/.test(campo) ? `'${campo}` : campo;
+  return /[";\n]/.test(seguro) ? `"${seguro.replace(/"/g, '""')}"` : seguro;
 }
 
 /** CSV com ; (abre direto no Excel pt-BR). */
@@ -286,7 +289,62 @@ export function exportarCsv(produtos: Produto[]): string {
 }
 
 export function arredondar(valor: number): number {
-  return Math.round(valor * 100) / 100;
+  // Epsilon corrige o float: 1.005 * 100 = 100.4999... arredondava pra 1,00.
+  return Math.round((valor + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Lê número do jeito que brasileiro digita: "1.234,56", "12,90", "12.90",
+ * "1.234" (milhar), "R$ 7,99". Retorna null se não der pra entender —
+ * nunca vira 0 em silêncio (preço "1.234,56" antes salvava como R$ 0!).
+ */
+export function parseNumeroBR(texto: string): number | null {
+  const limpo = texto.trim().replace(/^R\$\s*/i, "").replace(/\s/g, "");
+  if (!limpo) return null;
+  let normalizado: string;
+  if (limpo.includes(",")) {
+    // vírgula é o decimal; ponto é milhar
+    normalizado = limpo.replace(/\./g, "").replace(",", ".");
+  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(limpo)) {
+    normalizado = limpo.replace(/\./g, ""); // só milhar: 1.234 = 1234
+  } else {
+    normalizado = limpo;
+  }
+  if (!/^-?\d+(\.\d+)?$/.test(normalizado)) return null;
+  const valor = Number(normalizado);
+  return Number.isFinite(valor) ? valor : null;
+}
+
+/**
+ * Estado salvo no navegador pode estar corrompido/editado: filtra item
+ * inválido em vez de deixar a tela quebrar (ex.: quantidade como string
+ * derrubava as contas). Retorna null se nem o formato básico conferir.
+ */
+export function sanitizarEstadoSalvo(
+  valor: unknown,
+): { produtos: Produto[]; movimentos: Movimento[] } | null {
+  if (typeof valor !== "object" || valor === null) return null;
+  const obj = valor as { produtos?: unknown; movimentos?: unknown };
+  if (!Array.isArray(obj.produtos) || !Array.isArray(obj.movimentos)) return null;
+  const numero = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+  const produtos = obj.produtos.filter((p): p is Produto => {
+    if (typeof p !== "object" || p === null) return false;
+    const x = p as Partial<Produto>;
+    return typeof x.id === "string" && typeof x.nome === "string"
+      && typeof x.categoria === "string" && typeof x.sku === "string"
+      && typeof x.unidade === "string"
+      && numero(x.quantidade) && numero(x.estoqueMinimo)
+      && numero(x.precoCusto) && numero(x.precoVenda);
+  });
+  const movimentos = obj.movimentos.filter((m): m is Movimento => {
+    if (typeof m !== "object" || m === null) return false;
+    const x = m as Partial<Movimento>;
+    return typeof x.id === "string" && typeof x.produtoId === "string"
+      && typeof x.produtoNome === "string" && typeof x.motivo === "string"
+      && typeof x.dataISO === "string" && numero(x.quantidade)
+      && (x.tipo === "entrada" || x.tipo === "saida" || x.tipo === "ajuste");
+  });
+  return { produtos, movimentos };
 }
 
 // ---------------------------------------------------------------------------

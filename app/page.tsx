@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   aplicarMovimento,
   CATEGORIAS,
@@ -10,7 +10,9 @@ import {
   gerarSku,
   margemPercentual,
   ordenarProdutos,
+  parseNumeroBR,
   produtosParaRepor,
+  sanitizarEstadoSalvo,
   resumoPorCategoria,
   statusEstoque,
   totalUnidades,
@@ -27,7 +29,7 @@ import {
 } from "../lib/estoque";
 import { criarAuth, type Usuario } from "../lib/auth";
 
-/** Chave antiga (antes do login): a primeira conta criada herda esses dados. */
+/** Chave antiga (era localStorage): migra pra conta no primeiro login. */
 const CHAVE_LEGADA = "caderneta-estoque-v1";
 const auth = criarAuth("caderneta-estoque");
 
@@ -63,57 +65,65 @@ export default function Pagina() {
   });
   const [movForm, setMovForm] = useState<{ produtoId: string; tipo: TipoMovimento; quantidade: string; motivo: string } | null>(null);
 
-  // Abre a caderneta DA CONTA: só os produtos/movimentos dela. Conta nova
-  // (sem dados salvos) começa com os exemplos fictícios pra demonstrar.
-  function abrirConta(u: Usuario, primeiraConta: boolean) {
-    if (primeiraConta) auth.migrarLegado(u.id, CHAVE_LEGADA);
-    let carregou = false;
-    try {
-      const salvo = localStorage.getItem(auth.chaveDados(u.id));
-      if (salvo) {
-        const estado = JSON.parse(salvo) as Estado;
-        if (Array.isArray(estado.produtos) && Array.isArray(estado.movimentos)) {
-          setProdutos(estado.produtos);
-          setMovimentos(estado.movimentos);
-          carregou = true;
-        }
+  const ultimoSalvoRef = useRef<string | null>(null);
+
+  // Abre a caderneta DA CONTA a partir do banco (sincroniza entre
+  // aparelhos). Sem dados no servidor + dados antigos neste navegador
+  // (mesmo e-mail) = migra pra cima. Conta nova começa com exemplos.
+  async function abrirConta(u: Usuario) {
+    const dados = await auth.carregarDados<Estado>();
+    if (dados) {
+      const estado = sanitizarEstadoSalvo(dados);
+      if (!estado) throw new Error("Os dados da tua conta vieram estranhos do servidor. Recarrega aí.");
+      ultimoSalvoRef.current = JSON.stringify(estado);
+      setProdutos(estado.produtos);
+      setMovimentos(estado.movimentos);
+    } else {
+      const antigos = auth.lerDadosLocaisAntigos(u.email, CHAVE_LEGADA);
+      const estadoAntigo = antigos ? sanitizarEstadoSalvo(antigos.dados) : null;
+      if (antigos && estadoAntigo) {
+        await auth.salvarDados(estadoAntigo);
+        antigos.limpar();
+        ultimoSalvoRef.current = JSON.stringify(estadoAntigo);
+        setProdutos(estadoAntigo.produtos);
+        setMovimentos(estadoAntigo.movimentos);
+        setAviso("☁️ Tuas anotações que tavam só neste navegador subiram pra tua conta — agora sincronizam entre aparelhos.");
+      } else {
+        ultimoSalvoRef.current = null; // exemplos serão salvos na conta
+        setProdutos(PRODUTOS_EXEMPLO);
+        setMovimentos(MOVIMENTOS_EXEMPLO);
       }
-    } catch {
-      /* dado corrompido: fica o exemplo fictício */
-    }
-    if (!carregou) {
-      setProdutos(PRODUTOS_EXEMPLO);
-      setMovimentos(MOVIMENTOS_EXEMPLO);
     }
     setUsuario(u);
     setPronto(true);
   }
 
-  // Sessão salva neste navegador? Volta direto pra caderneta da conta.
+  // Sessão aberta (cookie)? Volta direto pra caderneta da conta.
   useEffect(() => {
     auth
       .sessaoAtual()
-      .then((u) => {
-        if (u) abrirConta(u, false);
+      .then(async (u) => {
+        if (u) await abrirConta(u);
       })
-      .catch(() => {
-        /* sem WebCrypto/sessão: fica na tela de entrada */
+      .catch((e) => {
+        setErroAuth(e instanceof Error ? e.message : "Não deu pra conferir tua sessão.");
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Salva só na chave da conta logada, e só depois de carregar os dados dela
-  // (senão o exemplo sobrescreveria a caderneta de verdade).
+  // Salva no banco (debounce), só depois de carregar os dados da conta —
+  // nunca sobrescreve o servidor com exemplo de tela recém-aberta.
   useEffect(() => {
     if (!usuario || !pronto) return;
-    try {
-      localStorage.setItem(
-        auth.chaveDados(usuario.id),
-        JSON.stringify({ produtos, movimentos } satisfies Estado),
-      );
-    } catch {
-      /* navegador sem espaço/permissão: segue sem salvar */
-    }
+    const payload = JSON.stringify({ produtos, movimentos } satisfies Estado);
+    if (payload === ultimoSalvoRef.current) return;
+    const timer = setTimeout(() => {
+      auth
+        .salvarDados({ produtos, movimentos })
+        .then(() => { ultimoSalvoRef.current = payload; })
+        .catch(() => setAviso("⚠️ Não consegui salvar no servidor agora — confere a internet. A alteração tá na tela e tento de novo na próxima mexida."));
+    }, 600);
+    return () => clearTimeout(timer);
   }, [produtos, movimentos, usuario, pronto]);
 
   async function enviarAuth(e: React.FormEvent) {
@@ -122,20 +132,18 @@ export default function Pagina() {
     setOcupadoAuth(true);
     try {
       if (modoAuth === "cadastrar") {
-        const { usuario: u, primeiraConta } = await auth.cadastrar(
+        const { usuario: u } = await auth.cadastrar(
           authForm.nome,
           authForm.email,
           authForm.senha,
         );
-        abrirConta(u, primeiraConta);
+        await abrirConta(u);
         setAviso(
-          primeiraConta
-            ? `Conta criada, ${u.nome.split(" ")[0]}! Se já tinha anotações neste navegador, elas vieram pra tua caderneta.`
-            : `Conta criada, ${u.nome.split(" ")[0]}! Tua caderneta começa com exemplos fictícios — apaga e anota os teus.`,
+          `Conta criada, ${u.nome.split(" ")[0]}! Se já tinha anotações neste navegador com esse e-mail, elas subiram pra tua conta; senão, a caderneta começa com exemplos fictícios.`,
         );
       } else {
         const u = await auth.entrar(authForm.email, authForm.senha);
-        abrirConta(u, false);
+        await abrirConta(u);
         setAviso(`Bem-vindo de volta, ${u.nome.split(" ")[0]}!`);
       }
       setAuthForm({ nome: "", email: "", senha: "" });
@@ -166,14 +174,23 @@ export default function Pagina() {
 
   function adicionarProduto(e: React.FormEvent) {
     e.preventDefault();
+    // Número pt-BR de verdade: "1.234,56" é mil e pouco, não zero.
+    const quantidade = form.quantidade.trim() === "" ? 0 : parseNumeroBR(form.quantidade);
+    const estoqueMinimo = form.estoqueMinimo.trim() === "" ? 0 : parseNumeroBR(form.estoqueMinimo);
+    const precoCusto = form.precoCusto.trim() === "" ? 0 : parseNumeroBR(form.precoCusto);
+    const precoVenda = form.precoVenda.trim() === "" ? 0 : parseNumeroBR(form.precoVenda);
+    if (quantidade === null || estoqueMinimo === null || precoCusto === null || precoVenda === null) {
+      setAviso("Confere os números aí, mano: usa formato tipo 12,90 ou 1.234,56.");
+      return;
+    }
     const novo = {
       nome: form.nome,
       categoria: form.categoria,
       sku: "",
-      quantidade: Number(form.quantidade) || 0,
-      estoqueMinimo: Number(form.estoqueMinimo) || 0,
-      precoCusto: Number(form.precoCusto.replace(",", ".")) || 0,
-      precoVenda: Number(form.precoVenda.replace(",", ".")) || 0,
+      quantidade,
+      estoqueMinimo,
+      precoCusto,
+      precoVenda,
       unidade: form.unidade,
     };
     const erros = validarNovoProduto(novo, produtos);
@@ -197,10 +214,15 @@ export default function Pagina() {
     if (!movForm) return;
     const produto = produtos.find((p) => p.id === movForm.produtoId);
     if (!produto) return;
+    const quantidadeMov = parseNumeroBR(movForm.quantidade);
+    if (quantidadeMov === null) {
+      setAviso("Quantidade inválida. Usa número tipo 10 ou 2,5.");
+      return;
+    }
     const resultado = aplicarMovimento(
       produto,
       movForm.tipo,
-      Number(movForm.quantidade),
+      quantidadeMov,
       movForm.motivo,
       new Date().toISOString(),
       `m-${Date.now()}`,
@@ -258,9 +280,10 @@ export default function Pagina() {
         <section className="cartao-login" aria-label={modoAuth === "entrar" ? "Entrar" : "Criar conta"}>
           <h2>{modoAuth === "entrar" ? "Abre tua caderneta" : "Cria a conta da tua loja"}</h2>
           <p className="login-texto">
-            Cada loja tem a própria caderneta: uma conta não enxerga o estoque da outra.
-            A senha fica guardada só como hash com salt (nunca em texto puro), neste
-            navegador, sem servidor.
+            Cada loja tem a própria caderneta no banco: uma conta não enxerga o estoque
+            da outra, e os dados sincronizam entre celular e PC. Senha só como hash com
+            salt no servidor, nunca em texto puro. Já tinha conta neste navegador? Entra
+            com o mesmo e-mail que tuas anotações sobem pra conta.
           </p>
           <form className="formulario-login" onSubmit={enviarAuth}>
             {modoAuth === "cadastrar" && (
@@ -324,8 +347,8 @@ export default function Pagina() {
           </button>
         </section>
         <footer>
-          Projeto de portfólio do Victor · Next.js + TypeScript · contas e dados salvos só
-          neste navegador.
+          Projeto de portfólio do Victor · Next.js + TypeScript · conta e dados no banco
+          (Vercel Blob privado), sincronizando entre aparelhos.
         </footer>
       </main>
     );
@@ -347,7 +370,7 @@ export default function Pagina() {
 
       <p className="nota-exemplo">
         ⚠ Conta nova começa com <strong>produtos fictícios</strong> de exemplo. Tudo que
-        você anotar fica salvo só neste navegador (localStorage), na tua conta, sem servidor.
+        você anotar fica salvo no banco da tua conta e sincroniza entre aparelhos.
       </p>
 
       <section className="resumo" aria-label="Resumo do estoque">
@@ -654,8 +677,8 @@ export default function Pagina() {
       </div>
 
       <footer>
-        Projeto de portfólio do Victor · Next.js + TypeScript · dados fictícios, salvos só no
-        teu navegador.
+        Projeto de portfólio do Victor · Next.js + TypeScript · dados da conta no banco
+        (Vercel Blob privado).
       </footer>
     </main>
   );

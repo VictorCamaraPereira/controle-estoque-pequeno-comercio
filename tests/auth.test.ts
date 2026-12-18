@@ -1,5 +1,10 @@
+// Cliente da conta no servidor: fala com /api/conta (cookie HttpOnly),
+// não guarda senha/dado no navegador, e sabe ler os dados antigos do
+// localStorage pra migração (limpando só depois de salvar no banco).
 import { describe, expect, it } from "vitest";
-import { criarAuth, validarCadastro, type Armazenamento } from "../lib/auth";
+import { criarAuth, validarCadastro, type Armazenamento, type FetchFn } from "../lib/auth";
+
+const NS = "caderneta-estoque";
 
 function armazenamentoFalso(): Armazenamento & { mapa: Map<string, string> } {
   const mapa = new Map<string, string>();
@@ -11,99 +16,94 @@ function armazenamentoFalso(): Armazenamento & { mapa: Map<string, string> } {
   };
 }
 
-describe("auth local (criar conta + login + isolamento)", () => {
-  it("cadastra, já entra com sessão válida e NÃO salva a senha em texto puro", async () => {
+function fetchFalso(respostas: Record<string, { status: number; corpo: unknown }>) {
+  const chamadas: { url: string; init?: RequestInit }[] = [];
+  const fetchFn: FetchFn = async (url, init) => {
+    chamadas.push({ url, init });
+    const acao = new URL(url, "http://local").searchParams.get("acao") ?? "";
+    const r = respostas[acao] ?? { status: 404, corpo: { erro: "sem rota" } };
+    return new Response(JSON.stringify(r.corpo), {
+      status: r.status,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  return { fetchFn, chamadas };
+}
+
+describe("auth no servidor (cliente da API)", () => {
+  it("cadastra e entra chamando a API, sem guardar senha no navegador", async () => {
     const store = armazenamentoFalso();
-    const auth = criarAuth("caderneta-estoque", store);
-    const { usuario, primeiraConta } = await auth.cadastrar("Loja da Ana", "Ana@Exemplo.com", "senha-forte-1");
-    expect(primeiraConta).toBe(true);
+    store.setItem(`${NS}:sessao-atual:v1`, "token-antigo");
+    const { fetchFn, chamadas } = fetchFalso({
+      cadastrar: { status: 201, corpo: { usuario: { id: "u-1", nome: "Ana", email: "ana@exemplo.com" } } },
+      entrar: { status: 200, corpo: { usuario: { id: "u-1", nome: "Ana", email: "ana@exemplo.com" } } },
+    });
+    const auth = criarAuth(NS, { fetchFn, armazenamento: store });
+    const { usuario } = await auth.cadastrar("Ana", "Ana@Exemplo.com", "senha-forte-1");
     expect(usuario.email).toBe("ana@exemplo.com");
-    expect((await auth.sessaoAtual())?.id).toBe(usuario.id);
-    const tudoSalvo = [...store.mapa.values()].join("\n");
-    expect(tudoSalvo).not.toContain("senha-forte-1");
-    const contas = JSON.parse(store.mapa.get("caderneta-estoque:contas:v1")!);
-    expect(contas[0].salt).toMatch(/^[0-9a-f]{32}$/);
-    expect(contas[0].hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(contas[0].iteracoes).toBeGreaterThanOrEqual(100_000);
+    expect(chamadas[0].url).toContain("acao=cadastrar");
+    expect(JSON.parse(String(chamadas[0].init?.body)).email).toBe("ana@exemplo.com");
+    expect(chamadas[0].init?.credentials).toBe("same-origin");
+    // sessão antiga local some; nada de senha persistida no navegador
+    expect(store.mapa.has(`${NS}:sessao-atual:v1`)).toBe(false);
+    expect([...store.mapa.values()].join("")).not.toContain("senha-forte-1");
+    await auth.entrar("ana@exemplo.com", "senha-forte-1");
+    expect(chamadas[1].url).toContain("acao=entrar");
   });
 
-  it("mesma senha em duas contas gera salt e hash diferentes", async () => {
-    const store = armazenamentoFalso();
-    const auth = criarAuth("caderneta-estoque", store);
-    await auth.cadastrar("Um", "um@exemplo.com", "mesma-senha-1");
-    const segunda = await auth.cadastrar("Dois", "dois@exemplo.com", "mesma-senha-1");
-    expect(segunda.primeiraConta).toBe(false);
-    const contas = JSON.parse(store.mapa.get("caderneta-estoque:contas:v1")!);
-    expect(contas[0].salt).not.toBe(contas[1].salt);
-    expect(contas[0].hash).not.toBe(contas[1].hash);
-  });
-
-  it("recusa e-mail duplicado (sem diferenciar maiúsculas) e cadastro inválido", async () => {
-    const auth = criarAuth("caderneta-estoque", armazenamentoFalso());
-    await auth.cadastrar("Um", "um@exemplo.com", "senha-forte-1");
-    await expect(auth.cadastrar("Outro", "UM@exemplo.com", "outra-senha-1")).rejects.toThrow(/já existe/i);
-    await expect(auth.cadastrar("X", "email-torto", "curta")).rejects.toThrow();
+  it("erro do servidor vira mensagem pro usuário; 401 em 'eu' = sem sessão", async () => {
+    const { fetchFn } = fetchFalso({
+      entrar: { status: 401, corpo: { erro: "E-mail ou senha não conferem." } },
+      eu: { status: 401, corpo: { erro: "Sem sessão aberta." } },
+    });
+    const auth = criarAuth(NS, { fetchFn, armazenamento: armazenamentoFalso() });
+    await expect(auth.entrar("ana@exemplo.com", "errada-123")).rejects.toThrow("não conferem");
+    expect(await auth.sessaoAtual()).toBeNull();
     expect(validarCadastro("", "a@b.com", "12345678").length).toBeGreaterThan(0);
-    expect(validarCadastro("Nome", "a@b.com", "1234567").length).toBeGreaterThan(0);
     expect(validarCadastro("Nome", "a@b.com", "12345678")).toEqual([]);
+    await expect(auth.cadastrar("X", "email-torto", "curta")).rejects.toThrow();
   });
 
-  it("login certo entra; senha errada e e-mail inexistente dão o mesmo erro genérico", async () => {
-    const auth = criarAuth("caderneta-estoque", armazenamentoFalso());
-    await auth.cadastrar("Um", "um@exemplo.com", "senha-forte-1");
-    await auth.sair();
-    expect(await auth.sessaoAtual()).toBeNull();
-    await expect(auth.entrar("um@exemplo.com", "senha-errada-1")).rejects.toThrow("E-mail ou senha não conferem.");
-    await expect(auth.entrar("ninguem@exemplo.com", "senha-forte-1")).rejects.toThrow("E-mail ou senha não conferem.");
-    const usuario = await auth.entrar(" UM@exemplo.com ", "senha-forte-1");
-    expect(usuario.nome).toBe("Um");
-    expect((await auth.sessaoAtual())?.email).toBe("um@exemplo.com");
+  it("carrega e salva os dados da conta pela API", async () => {
+    const { fetchFn, chamadas } = fetchFalso({
+      dados: { status: 200, corpo: { dados: [{ id: "1" }] } },
+      salvar: { status: 200, corpo: { ok: true } },
+    });
+    const auth = criarAuth(NS, { fetchFn, armazenamento: armazenamentoFalso() });
+    expect(await auth.carregarDados()).toEqual([{ id: "1" }]);
+    await auth.salvarDados([{ id: "2" }]);
+    expect(chamadas[1].init?.method).toBe("PUT");
+    expect(JSON.parse(String(chamadas[1].init?.body))).toEqual({ dados: [{ id: "2" }] });
   });
 
-  it("sessão expirada não vale e sair invalida o token na hora", async () => {
+  it("migração: lê dados da conta local com o mesmo e-mail e limpa só no limpar()", () => {
     const store = armazenamentoFalso();
-    const auth = criarAuth("caderneta-estoque", store);
-    await auth.cadastrar("Um", "um@exemplo.com", "senha-forte-1");
-    const sessoes = JSON.parse(store.mapa.get("caderneta-estoque:sessoes:v1")!);
-    sessoes[0].expiraEm = Date.now() - 1000;
-    store.mapa.set("caderneta-estoque:sessoes:v1", JSON.stringify(sessoes));
-    expect(await auth.sessaoAtual()).toBeNull();
-
-    await auth.entrar("um@exemplo.com", "senha-forte-1");
-    expect(await auth.sessaoAtual()).not.toBeNull();
-    await auth.sair();
-    expect(await auth.sessaoAtual()).toBeNull();
-    expect(store.mapa.has("caderneta-estoque:sessao-atual:v1")).toBe(false);
+    store.setItem(`${NS}:contas:v1`, JSON.stringify([
+      { id: "velha1", email: "ana@exemplo.com" },
+      { id: "velha2", email: "beto@exemplo.com" },
+    ]));
+    store.setItem(`${NS}:dados:velha1:v1`, JSON.stringify([{ item: "da Ana" }]));
+    store.setItem(`${NS}:dados:velha2:v1`, JSON.stringify([{ item: "do Beto" }]));
+    const auth = criarAuth(NS, { armazenamento: store });
+    const antigos = auth.lerDadosLocaisAntigos("ANA@exemplo.com", `${NS}-legado`);
+    expect(antigos?.dados).toEqual([{ item: "da Ana" }]);
+    // ainda não apagou nada (só depois de salvar no servidor)
+    expect(store.mapa.has(`${NS}:dados:velha1:v1`)).toBe(true);
+    antigos?.limpar();
+    expect(store.mapa.has(`${NS}:dados:velha1:v1`)).toBe(false);
+    // conta do Beto continua intacta pra migrar quando ele entrar
+    expect(store.mapa.has(`${NS}:dados:velha2:v1`)).toBe(true);
+    expect(JSON.parse(store.mapa.get(`${NS}:contas:v1`)!)).toHaveLength(1);
+    expect(auth.lerDadosLocaisAntigos("ninguem@exemplo.com")).toBeNull();
   });
 
-  it("isolamento: cada conta lê/escreve só na própria chave de dados", async () => {
+  it("migração: chave legada pré-login também sobe", () => {
     const store = armazenamentoFalso();
-    const auth = criarAuth("caderneta-estoque", store);
-    const a = (await auth.cadastrar("Conta A", "a@exemplo.com", "senha-forte-1")).usuario;
-    store.setItem(auth.chaveDados(a.id), JSON.stringify(["estoque da conta A"]));
-    const b = (await auth.cadastrar("Conta B", "b@exemplo.com", "senha-forte-2")).usuario;
-    expect(auth.chaveDados(a.id)).not.toBe(auth.chaveDados(b.id));
-    // B não enxerga nada de A: a chave dela nem existe ainda.
-    expect(store.getItem(auth.chaveDados(b.id))).toBeNull();
-    store.setItem(auth.chaveDados(b.id), JSON.stringify(["estoque da conta B"]));
-    expect(store.getItem(auth.chaveDados(a.id))).toContain("conta A");
-    expect(store.getItem(auth.chaveDados(b.id))).toContain("conta B");
-    // E a sessão troca junto: logada como B, depois volta pra A sem misturar.
-    expect((await auth.sessaoAtual())?.id).toBe(b.id);
-    await auth.entrar("a@exemplo.com", "senha-forte-1");
-    expect((await auth.sessaoAtual())?.id).toBe(a.id);
-  });
-
-  it("migração do legado: só move uma vez e apaga a chave antiga", async () => {
-    const store = armazenamentoFalso();
-    const auth = criarAuth("caderneta-estoque", store);
-    store.setItem("caderneta-estoque-legado-v1", JSON.stringify(["dado de antes do login"]));
-    const a = (await auth.cadastrar("Conta A", "a@exemplo.com", "senha-forte-1")).usuario;
-    expect(auth.migrarLegado(a.id, "caderneta-estoque-legado-v1")).toBe(true);
-    expect(store.getItem(auth.chaveDados(a.id))).toContain("antes do login");
-    expect(store.getItem("caderneta-estoque-legado-v1")).toBeNull();
-    const b = (await auth.cadastrar("Conta B", "b@exemplo.com", "senha-forte-2")).usuario;
-    expect(auth.migrarLegado(b.id, "caderneta-estoque-legado-v1")).toBe(false);
-    expect(store.getItem(auth.chaveDados(b.id))).toBeNull();
+    store.setItem(`${NS}-legado`, JSON.stringify([{ item: "antes do login" }]));
+    const auth = criarAuth(NS, { armazenamento: store });
+    const antigos = auth.lerDadosLocaisAntigos("ana@exemplo.com", `${NS}-legado`);
+    expect(antigos?.dados).toEqual([{ item: "antes do login" }]);
+    antigos?.limpar();
+    expect(store.mapa.has(`${NS}-legado`)).toBe(false);
   });
 });
