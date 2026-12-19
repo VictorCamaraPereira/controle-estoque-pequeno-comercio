@@ -1,6 +1,6 @@
-# Caderneta de Estoque — controle pra pequeno comércio
+# Caderneta de Estoque — controle para pequeno comércio
 
-Projeto de portfólio do Victor: a caderneta da mercearia virando sistema.
+Projeto de portfólio: a caderneta da mercearia transformada em sistema.
 Next.js + TypeScript, dados **fictícios** de exemplo, conta e estoque salvos
 no **banco** (Vercel Blob privado, sincroniza entre aparelhos):
   cada loja só enxerga o próprio estoque.
@@ -15,7 +15,7 @@ no **banco** (Vercel Blob privado, sincroniza entre aparelhos):
 - **Busca sem acento** (digita "acucar", acha "Açúcar"), filtro por categoria/situação e ordenação (nome, saldo, valor parado, margem).
 - **Anotar produto novo** com SKU gerado sozinho e validação (nome, preços, SKU duplicado).
 - **Exportar CSV** (`;`, vírgula decimal — abre direto no Excel pt-BR).
-- **Persistência no banco**: fecha, troca de aparelho, entra com a mesma conta que tá tudo lá. Botão "Restaurar exemplo" volta pros dados fictícios.
+- **Persistência no banco**: fecha, troca de aparelho, entra com a mesma conta e está tudo lá. O botão "Restaurar exemplo" volta para os dados fictícios.
 
 ## Identidade visual
 
@@ -25,7 +25,7 @@ Nada de neon futurista.
 
 ## Como rodar
 
-Pré-requisito: Node.js 20+ (no PC do Victor já tem).
+Pré-requisito: Node.js 20+ (já instalado no PC usado no desenvolvimento).
 
 ```powershell
 cd C:\Users\joaov\Desktop\Projetos-Victor\Controle-Estoque-Pequeno-Comercio
@@ -33,8 +33,8 @@ npm.cmd install
 npm.cmd run dev
 ```
 
-Abre http://localhost:3000 no navegador. (`npm.cmd` porque o PowerShell dele
-bloqueia o `npm.ps1` — no terminal comum, `npm` normal funciona.)
+Abra http://localhost:3000 no navegador. (`npm.cmd` porque o PowerShell dessa máquina
+bloqueia o `npm.ps1` — no terminal comum, o `npm` normal funciona.)
 
 ## Testes e build
 
@@ -80,10 +80,10 @@ tests/           testes automatizados
   do corpo da requisição. Conta nova começa com os exemplos fictícios.
 - **Migração sem perda**: quem já tinha conta/dados neste navegador (era
   localStorage) entra com o **mesmo e-mail** — se o servidor ainda não tem dados
-  pra conta, os dados locais sobem pro banco e as chaves antigas são limpas
+  para a conta, os dados locais sobem para o banco e as chaves antigas são limpas
   (ver `lib/auth.ts`). localStorage não guarda mais conta, sessão nem dado.
 - Limitações honestas: Blob não é banco relacional (duas gravações simultâneas
   da mesma conta = última escrita vence; escala de verdade pede Postgres), sem
   recuperação de senha por e-mail, e rodando local sem o token do Blob a API usa
-  memória temporária só pra desenvolver (na Vercel sem store conectado, responde
+  memória temporária só para desenvolver (na Vercel sem store conectado, responde
   500 em vez de fingir que salvou). Conferir de fora: `GET /api/conta?acao=saude`.
